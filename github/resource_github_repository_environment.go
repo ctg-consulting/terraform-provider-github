@@ -2,9 +2,11 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 
 	"github.com/google/go-github/v92/github"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
@@ -178,8 +180,7 @@ func resourceGithubRepositoryEnvironmentCreate(ctx context.Context, d *schema.Re
 	envName := d.Get("environment").(string)
 	updateData := createUpdateEnvironmentData(d)
 
-	_, _, err := client.Repositories.CreateUpdateEnvironment(ctx, owner, repoName, envName, &updateData)
-	if err != nil {
+	if err := writeRepositoryEnvironment(ctx, client, owner, repoName, envName, &updateData); err != nil {
 		return diag.FromErr(err)
 	}
 
@@ -211,7 +212,7 @@ func resourceGithubRepositoryEnvironmentRead(ctx context.Context, d *schema.Reso
 	repoName := d.Get("repository").(string)
 	envName := d.Get("environment").(string)
 
-	env, _, err := client.Repositories.GetEnvironment(ctx, owner, repoName, envName)
+	env, err := requestRepositoryEnvironment(ctx, client, http.MethodGet, owner, repoName, envName, nil)
 	if err != nil {
 		if ghErr, ok := errors.AsType[*github.ErrorResponse](err); ok {
 			if ghErr.Response.StatusCode == http.StatusNotFound {
@@ -231,7 +232,7 @@ func resourceGithubRepositoryEnvironmentRead(ctx context.Context, d *schema.Reso
 	}
 
 	for _, pr := range env.ProtectionRules {
-		switch pr.GetType() {
+		switch pr.Type {
 		case "wait_timer":
 			if err = d.Set("wait_timer", pr.WaitTimer); err != nil {
 				return diag.FromErr(err)
@@ -242,14 +243,14 @@ func resourceGithubRepositoryEnvironmentRead(ctx context.Context, d *schema.Reso
 			users := make([]int64, 0)
 
 			for _, r := range pr.Reviewers {
-				switch *r.Type {
+				switch r.Type {
 				case "Team":
-					if r.Reviewer.(*github.Team).ID != nil {
-						teams = append(teams, *r.Reviewer.(*github.Team).ID)
+					if r.Reviewer.ID != nil {
+						teams = append(teams, *r.Reviewer.ID)
 					}
 				case "User":
-					if r.Reviewer.(*github.User).ID != nil {
-						users = append(users, *r.Reviewer.(*github.User).ID)
+					if r.Reviewer.ID != nil {
+						users = append(users, *r.Reviewer.ID)
 					}
 				}
 			}
@@ -295,8 +296,7 @@ func resourceGithubRepositoryEnvironmentUpdate(ctx context.Context, d *schema.Re
 	envName := d.Get("environment").(string)
 	updateData := createUpdateEnvironmentData(d)
 
-	_, _, err := client.Repositories.CreateUpdateEnvironment(ctx, owner, repoName, envName, &updateData)
-	if err != nil {
+	if err := writeRepositoryEnvironment(ctx, client, owner, repoName, envName, &updateData); err != nil {
 		return diag.FromErr(err)
 	}
 
@@ -307,6 +307,68 @@ func resourceGithubRepositoryEnvironmentUpdate(ctx context.Context, d *schema.Re
 	d.SetId(id)
 
 	return nil
+}
+
+type repositoryEnvironmentResponse struct {
+	ID                     int64                `json:"id"`
+	CanAdminsBypass        *bool                `json:"can_admins_bypass"`
+	DeploymentBranchPolicy *github.BranchPolicy `json:"deployment_branch_policy"`
+	ProtectionRules        []struct {
+		Type              string                          `json:"type"`
+		WaitTimer         *int                            `json:"wait_timer"`
+		PreventSelfReview *bool                           `json:"prevent_self_review"`
+		Reviewers         []repositoryEnvironmentReviewer `json:"reviewers"`
+	} `json:"protection_rules"`
+}
+
+type repositoryEnvironmentReviewer struct {
+	Type     string `json:"type"`
+	Reviewer struct {
+		ID *int64 `json:"id"`
+	} `json:"reviewer"`
+}
+
+func (r *repositoryEnvironmentReviewer) UnmarshalJSON(data []byte) error {
+	type reviewer repositoryEnvironmentReviewer
+	if err := json.Unmarshal(data, (*reviewer)(r)); err != nil {
+		return err
+	}
+	switch r.Type {
+	case "BusinessTeam":
+		r.Type = "Team"
+	case "Team", "User":
+	default:
+		return fmt.Errorf("unsupported environment reviewer type %q", r.Type)
+	}
+	return nil
+}
+
+func requestRepositoryEnvironment(ctx context.Context, client *github.Client, method, owner, repo, name string, data any) (*repositoryEnvironmentResponse, error) {
+	// The SDK's environment decoder predates the BusinessTeam reviewer type.
+	path := fmt.Sprintf("repos/%s/%s/environments/%s", owner, repo, url.PathEscape(name))
+	request, err := client.NewRequest(ctx, method, path, data)
+	if err != nil {
+		return nil, err
+	}
+
+	var environment repositoryEnvironmentResponse
+	if _, err := client.Do(request, &environment); err != nil {
+		return nil, err
+	}
+	if environment.ID <= 0 {
+		return nil, errors.New("GitHub response did not contain an environment ID")
+	}
+	return &environment, nil
+}
+
+func writeRepositoryEnvironment(ctx context.Context, client *github.Client, owner, repo, name string, data *github.CreateUpdateEnvironment) error {
+	if len(data.Reviewers) == 0 {
+		// Retain the SDK fallback for accounts without reviewer support.
+		_, _, err := client.Repositories.CreateUpdateEnvironment(ctx, owner, repo, name, data)
+		return err
+	}
+	_, err := requestRepositoryEnvironment(ctx, client, http.MethodPut, owner, repo, name, data)
+	return err
 }
 
 func resourceGithubRepositoryEnvironmentDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
